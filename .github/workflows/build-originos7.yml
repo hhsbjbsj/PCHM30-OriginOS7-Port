@@ -68,13 +68,15 @@ jobs:
           chmod +x scripts/patch_boot_originos7.sh scripts/build_originos7_erofs.sh scripts/extract_vivo_payload.py
           ./scripts/patch_boot_originos7.sh \
             /tmp/base_assets/boot-run9.img \
-            /tmp/base_assets/Image.gz-dtb-a17-run28 \
             /tmp/originos7_out/boot-originos7.img \
-            "${{ inputs.selinux_mode || 'permissive' }}"
+            "${{ inputs.selinux_mode || 'permissive' }}" \
+            1 \
+            /tmp/base_assets/Image.gz-dtb-a17-run28
+          ls -lh /tmp/originos7_out/boot-originos7.img
 
       - name: Build single-partition OriginOS 7 EROFS system.img (<= 5.10 GiB)
         run: |
-          sudo ./scripts/build_originos7_erofs.sh \
+          sudo VIVO_WORKERS=36 ./scripts/build_originos7_erofs.sh \
             "${{ inputs.donor_url || 'https://sysuptxdl.vivo.com.cn/upgrade/oem/files/20261105033848e16bd87038e4ad12a0f8d867fffbdfe5.zip' }}" \
             /tmp/base_assets/com.android.vndk.v30.apex \
             "$PWD/pchm30_assets" \

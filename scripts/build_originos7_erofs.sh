@@ -116,10 +116,16 @@ for mdir in "$SYS_DIR" "$PROD_DIR" "$SYSEXT_DIR"; do
     ! -path '*/bootanimation*' ! -path '*/apex/*' ! -path '*/framework/*' \
     -print -delete 2>/dev/null || true
 done
-rm -rf "$SYS_DIR/etc/vivo_ai" "$SYS_DIR/etc/bluelm" "$SYS_DIR/etc/ai_model" "$SYS_DIR/etc/npu" "$SYS_DIR/etc/aigc" 2>/dev/null || true
+# Remove flagship Snapdragon 8 Elite / Adreno 830 precompiled shader cache (309 MiB, useless on SM6125 Adreno 610) & vivo AI models
+rm -rf "$SYS_DIR/etc/shaders_cache" "$SYS_DIR/etc/custom" \
+       "$SYS_DIR/etc/vivo_ai" "$SYS_DIR/etc/bluelm" "$SYS_DIR/etc/ai_model" "$SYS_DIR/etc/npu" "$SYS_DIR/etc/aigc" 2>/dev/null || true
 
-# Debloat non-essential vivo flagship AI/Satellite/Car/3rd-party apps while strictly preserving OriginOS Launcher, SystemUI, Settings, Dialer, Contacts, Messages, Gallery, FileManager, Clock, Calculator, Calendar, Notes, GameSpace!
+# Debloat non-essential vivo flagship AI/Satellite/Car/3rd-party/AOD/4D-haptics apps while strictly preserving
+# OriginOS Launcher (BBKLauncher2), SystemUI, Settings, Dialer, Contacts, Mms, Gallery, BBKFileManager,
+# DocumentsUI, FingerprintUI, Clock, Calculator, Calendar, Notes, GameCube, WebViewGoogle64!
 for pat in "*BlueLM*" "*Copilot*" "*AIGC*" "*LLM*" "*Jovi*" "*Satellite*" "*Beidou*" "*CarLife*" "*CarLink*" "*JoviInCar*" \
+           "AIService" "AIEngine" "AiAgent" "VivoGptAgent" "VivoAssistant" "VisionAid" "VoiceWakeup" "MagazineService" \
+           "NightPearlUI" "vibrator4d" "VivoTws" "HiBoard" "VivoUnionApk" "NewCall" "Favorite" \
            "*Douyin*" "*Weibo*" "*Baidu*" "*Gaode*" "*AMap*" "*Meituan*" "*Taobao*" "*Alipay*" "*WPS*" "*Toutiao*" \
            "*Kuaishou*" "*Pinduoduo*" "*JingDong*" "*Bilibili*" "*NetEase*" "*WeChat*" "*CTrip*" "*Qunar*" "*RedBook*" \
            "*Didi*" "*Eleme*" "*iQiyi*" "*Youku*" "*Sogou*" "*Ximalaya*" "*Fanqie*" "*Migu*" "*Tencent*" "*Kugou*" \
@@ -133,8 +139,8 @@ for pat in "*BlueLM*" "*Copilot*" "*AIGC*" "*LLM*" "*Jovi*" "*Satellite*" "*Beid
        "$PROD_DIR/app" "$PROD_DIR/priv-app" \
        -maxdepth 2 -type d -iname "$pat" \
        ! -iname "*SystemUI*" ! -iname "*Settings*" ! -iname "*Home*" ! -iname "*Launcher*" \
-       ! -iname "*GameSpace*" ! -iname "*GameMode*" ! -iname "*GameWatch*" ! -iname "*Monster*" \
-       ! -iname "*CameraExtensions*" ! -iname "*Graphene*" \
+       ! -iname "*GameSpace*" ! -iname "*GameMode*" ! -iname "*GameWatch*" ! -iname "*GameCube*" ! -iname "*Monster*" \
+       ! -iname "*CameraExtensions*" ! -iname "*Graphene*" ! -iname "*Fingerprint*" ! -iname "*DocumentsUI*" ! -iname "*JoviIme*" \
        -print -exec rm -rf {} + 2>/dev/null || true
 done
 
@@ -146,16 +152,17 @@ rm -f "$PROD_DIR/etc/displayconfig"/display_id_*.xml "$SYS_DIR/etc/displayconfig
 # Remove incompatible Android 17 com.qualcomm.location (crashes on frozen Android 11 GNSS HIDL HAL)
 rm -rf "$SYSEXT_DIR/priv-app/com.qualcomm.location" "$SYS_DIR/priv-app/com.qualcomm.location" "$PROD_DIR/priv-app/com.qualcomm.location" 2>/dev/null || true
 
-# Safety size check: if uncompressed tree is still > 6800 MiB, prune largest non-core media/app dirs so EROFS fits under 5220 MiB!
+# Safety size check: if uncompressed tree is still > 6800 MiB, prune optional large non-core dirs (NEVER FingerprintUI or DocumentsUI!)
 CUR_MB=$(du -sm "$WORK/merged" | awk '{print $1}')
 echo "=== Post-pass-1 uncompressed tree size: ${CUR_MB} MiB ==="
 if [ "$CUR_MB" -gt 6800 ]; then
   echo "  [AUTO-TRIM] Tree ${CUR_MB} MiB > 6800 MiB, trimming optional large non-core dirs..."
   rm -rf "$SYS_DIR/media/wallpaper" "$SYS_DIR/media/livewallpaper" "$SYS_DIR/etc/wallpaper" "$SYS_DIR/product/media" 2>/dev/null || true
-  for pat in "*Wallpaper*" "*Theme*" "*Music*" "*InputMethod*" "*Sogou*" "*Baidu*" "*OCR*" "*Scan*" "*Doc*" "*Print*" "*Cloud*" "*Backup*" "*FindPhone*" "*Member*" "*Club*" "*Account*"; do
+  for pat in "VivoThemeRes" "SimpleIconThemeRes" "BBKCloud" "FindPhone" "VivoMusicMixCard" "VivoMusicWidgetMix" \
+             "VivoBackupRestore" "GooglePrintRecommendationService" "PrintSpooler" "BuiltInPrintService" \
+             "VivoCredentialManager" "FidoClient"; do
     find "$SYS_DIR/app" "$SYS_DIR/priv-app" "$PROD_DIR/app" "$PROD_DIR/priv-app" \
          -maxdepth 2 -type d -iname "$pat" \
-         ! -iname "*SystemUI*" ! -iname "*Settings*" ! -iname "*Home*" ! -iname "*Launcher*" ! -iname "*LatinIME*" \
          -print -exec rm -rf {} + 2>/dev/null || true
   done
   echo "  [AUTO-TRIM] New uncompressed size: $(du -sm "$WORK/merged" | awk '{print $1}') MiB"
@@ -502,15 +509,15 @@ done
 # CRITICAL: PCHM30 /vendor/etc/init/hw/init.qcom.usb.rc mounts functionfs adb on boot; any second mount functionfs
 # in system/system_ext/product init triggers a Linux 4.14 ffs_fs_mount kernel panic in PID 1 (init)!
 rm -f "$SYS_DIR/etc/init/xgsi-usb.rc" "$SYSEXT_DIR/bin/qseelogd" "$SYS_DIR/bin/qseelogd" 2>/dev/null || true
-for ffs_rc in $(grep -rls "mount functionfs" "$SYS_DIR/etc/init" "$SYSEXT_DIR/etc/init" "$PROD_DIR/etc/init" 2>/dev/null || true); do
+for ffs_rc in $(grep -rls "mount functionfs" "$WORK/merged"/*.rc "$SYS_DIR/etc/init" "$SYSEXT_DIR/etc/init" "$PROD_DIR/etc/init" 2>/dev/null || true); do
   echo "  [PCHM30-USB-FIX] Commenting duplicate 'mount functionfs' in $ffs_rc"
   sed -i 's/^\([[:space:]]*mount[[:space:]]\+functionfs\)/# [PCHM30-NO-DUP-FFS] \1/g' "$ffs_rc"
 done
-if grep -rnE '^[[:space:]]*mount[[:space:]]+functionfs' "$SYS_DIR/etc/init" "$SYSEXT_DIR/etc/init" "$PROD_DIR/etc/init" 2>/dev/null; then
+if grep -rnE '^[[:space:]]*mount[[:space:]]+functionfs' "$WORK/merged"/*.rc "$SYS_DIR/etc/init" "$SYSEXT_DIR/etc/init" "$PROD_DIR/etc/init" 2>/dev/null; then
   echo "[ERROR] Residual uncommented 'mount functionfs' found in system init — would double-mount & panic Linux 4.14 ffs_fs_mount!"
   exit 1
 fi
-echo "  [PASS] Verified zero uncommented 'mount functionfs' in system init"
+echo "  [PASS] Verified zero uncommented 'mount functionfs' in system & root init"
 python3 - "$SYS_DIR/etc/init" "$SYSEXT_DIR/etc/init" "$PROD_DIR/etc/init" <<'PY'
 import re, sys
 from pathlib import Path

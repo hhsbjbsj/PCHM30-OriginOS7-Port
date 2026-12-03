@@ -1,30 +1,145 @@
 #!/usr/bin/env python3
 """
 Fast HTTP-Range extractor for vivo/iQOO Android 17 full OTA ZIPs where payload.bin is STORED.
+Uses persistent HTTP/HTTPS keep-alive connections across vivo's official CDN mirror pool
+(sysuptxdl / sysupwsdl / sysupwrdl) with automatic failover and per-host concurrency caps.
 Supports both standard AOSP field 2 operations and vivo vendor-extension field 8 operations,
 including op_type 0 (REPLACE), 1 (REPLACE_BZ), 6 (ZERO), 8 (REPLACE_XZ), 14 (REPLACE_ZSTD).
 """
-import bz2, concurrent.futures, lzma, os, struct, sys, time, urllib.request
+import bz2, concurrent.futures, http.client, lzma, os, ssl, struct, sys, threading, time
 from pathlib import Path
+from urllib.parse import urlparse
 import zstandard as zstd
 
-def fetch_range(url, start, end, retries=10):
-    expected = end - start + 1
-    for attempt in range(1, retries + 1):
+VIVO_MIRROR_HOSTS = (
+    "sysuptxdl.vivo.com.cn",
+    "sysupwsdl.vivo.com.cn",
+    "sysupwrdl.vivo.com.cn",
+)
+
+_tls_ctx = ssl.create_default_context()
+_thread_local = threading.local()
+
+class MirrorPool:
+    def __init__(self, primary_url, per_host_cap=16):
+        u = urlparse(primary_url)
+        self.path = u.path + (f"?{u.query}" if u.query else "")
+        self.mirrors = []
+        candidates = []
+        if u.hostname and u.hostname.endswith(".vivo.com.cn"):
+            # Try HTTP first (zero TLS overhead, identical signed CDN path), fallback to HTTPS
+            for h in [u.hostname, *[m for m in VIVO_MIRROR_HOSTS if m != u.hostname]]:
+                candidates.append(("http", h, 80))
+            candidates.append((u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80)))
+        else:
+            candidates.append((u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80)))
+
+        seen_hosts = set()
+        for scheme, host, port in candidates:
+            if host in seen_hosts:
+                continue
+            if self._probe(scheme, host, port):
+                seen_hosts.add(host)
+                self.mirrors.append((scheme, host, port, threading.Semaphore(per_host_cap)))
+                print(f"  [CDN] Verified mirror: {scheme}://{host}", flush=True)
+        if not self.mirrors:
+            self.mirrors.append((u.scheme, u.hostname, u.port or (443 if u.scheme == "https" else 80), threading.Semaphore(per_host_cap)))
+        self._rr = 0
+        self._rr_lock = threading.Lock()
+
+    def _make_conn(self, scheme, host, port, timeout=45):
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=_tls_ctx)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def _probe(self, scheme, host, port):
         try:
-            req = urllib.request.Request(
-                url,
-                headers={"Range": f"bytes={start}-{end}", "User-Agent": "Mozilla/5.0 (Linux; Android 17)"},
-            )
-            with urllib.request.urlopen(req, timeout=60) as r:
-                data = r.read()
-            if len(data) == expected:
-                return data
-        except Exception as e:
-            if attempt == retries:
-                raise RuntimeError(f"Range {start}-{end} failed after {retries} retries: {e}") from e
-        time.sleep(min(10, attempt * 1.5))
-    raise RuntimeError(f"Short read on range {start}-{end}")
+            c = self._make_conn(scheme, host, port, timeout=8)
+            c.request("GET", self.path, headers={"Range": "bytes=0-63", "User-Agent": "Mozilla/5.0"})
+            r = c.getresponse()
+            data = r.read()
+            c.close()
+            return r.status in (200, 206) and len(data) == 64
+        except Exception:
+            return False
+
+    def _get_conn(self, scheme, host, port):
+        conns = getattr(_thread_local, "conns", None)
+        if conns is None:
+            conns = {}
+            _thread_local.conns = conns
+        key = (scheme, host, port)
+        c = conns.get(key)
+        if c is None:
+            c = self._make_conn(scheme, host, port, timeout=45)
+            conns[key] = c
+        return c
+
+    def _drop_conn(self, scheme, host, port):
+        conns = getattr(_thread_local, "conns", None)
+        if conns:
+            c = conns.pop((scheme, host, port), None)
+            if c:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+    def get_total_size(self):
+        scheme, host, port, sem = self.mirrors[0]
+        with sem:
+            c = self._make_conn(scheme, host, port, timeout=30)
+            c.request("GET", self.path, headers={"Range": "bytes=0-63", "User-Agent": "Mozilla/5.0"})
+            r = c.getresponse()
+            cr = r.getheader("Content-Range", "")
+            r.read()
+            c.close()
+            return int(cr.split("/")[-1])
+
+    def fetch_range(self, start, end, retries=12):
+        expected = end - start + 1
+        with self._rr_lock:
+            base_idx = self._rr
+            self._rr += 1
+        n = len(self.mirrors)
+        last_err = None
+        for attempt in range(retries):
+            scheme, host, port, sem = self.mirrors[(base_idx + attempt) % n]
+            try:
+                with sem:
+                    c = self._get_conn(scheme, host, port)
+                    c.request(
+                        "GET",
+                        self.path,
+                        headers={
+                            "Range": f"bytes={start}-{end}",
+                            "User-Agent": "Mozilla/5.0 (Linux; Android 17)",
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    r = c.getresponse()
+                    if r.status not in (200, 206):
+                        status = r.status
+                        r.read()
+                        self._drop_conn(scheme, host, port)
+                        raise RuntimeError(f"HTTP {status} from {host}")
+                    chunks = []
+                    got = 0
+                    while got < expected:
+                        buf = r.read(min(1048576, expected - got))
+                        if not buf:
+                            break
+                        chunks.append(buf)
+                        got += len(buf)
+                    if got == expected:
+                        return b"".join(chunks)
+                    self._drop_conn(scheme, host, port)
+                    raise RuntimeError(f"Short read {got}/{expected} from {host}")
+            except Exception as e:
+                last_err = e
+                self._drop_conn(scheme, host, port)
+                time.sleep(min(8.0, 0.5 * (attempt + 1)))
+        raise RuntimeError(f"Range {start}-{end} failed after {retries} retries: {last_err}")
 
 def read_varint(buf, i):
     res, shift = 0, 0
@@ -54,23 +169,20 @@ def iter_fields(buf):
             raise ValueError(f"Unsupported protobuf wire type {wtype}")
         yield fnum, wtype, val
 
-def parse_zip_entries(url):
-    req = urllib.request.Request(url, headers={"Range": "bytes=0-63", "User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        cr = r.headers.get("Content-Range", "")
-        total = int(cr.split("/")[-1])
-    tail = fetch_range(url, max(0, total - 65536), total - 1)
+def parse_zip_entries(pool):
+    total = pool.get_total_size()
+    tail = pool.fetch_range(max(0, total - 65536), total - 1)
     eocd = tail.rfind(b"PK\x05\x06")
     assert eocd != -1, "ZIP EOCD not found"
     loc = tail.rfind(b"PK\x06\x07", 0, eocd)
     if loc != -1:
         z64_off = struct.unpack_from("<Q", tail, loc + 8)[0]
-        z64 = fetch_range(url, z64_off, z64_off + 55)
+        z64 = pool.fetch_range(z64_off, z64_off + 55)
         assert z64[:4] == b"PK\x06\x06"
         cd_size, cd_off = struct.unpack_from("<QQ", z64, 40)
     else:
         cd_size, cd_off = struct.unpack_from("<II", tail, eocd + 12)
-    cd = fetch_range(url, cd_off, cd_off + cd_size - 1)
+    cd = pool.fetch_range(cd_off, cd_off + cd_size - 1)
     entries = {}
     pos = 0
     while pos < len(cd):
@@ -98,17 +210,17 @@ def parse_zip_entries(url):
         pos += 46 + fn_len + ex_len + cm_len
     return total, entries
 
-def get_entry_data_offset(url, lh_off):
-    lh = fetch_range(url, lh_off, lh_off + 255)
+def get_entry_data_offset(pool, lh_off):
+    lh = pool.fetch_range(lh_off, lh_off + 255)
     assert lh[:4] == b"PK\x03\x04"
     fn_len, ex_len = struct.unpack_from("<HH", lh, 26)
     return lh_off + 30 + fn_len + ex_len
 
-def parse_manifest(url, p_start):
-    ph = fetch_range(url, p_start, p_start + 23)
+def parse_manifest(pool, p_start):
+    ph = pool.fetch_range(p_start, p_start + 23)
     assert ph[:4] == b"CrAU", f"Bad CrAU magic: {ph[:4]!r}"
     ver, manifest_len, meta_sig_len = struct.unpack_from(">QQI", ph, 4)
-    manifest_bytes = fetch_range(url, p_start + 24, p_start + 24 + manifest_len - 1)
+    manifest_bytes = pool.fetch_range(p_start + 24, p_start + 24 + manifest_len - 1)
     data_blob_start = p_start + 24 + manifest_len + meta_sig_len
 
     block_size = 4096
@@ -158,22 +270,20 @@ def decompress_op(op_type, raw):
     else:
         raise ValueError(f"Unsupported payload op_type={op_type}")
 
-def extract_partition(url, block_size, data_blob_start, pname, new_sz, ops, out_path, workers=8):
+def extract_partition(pool, block_size, data_blob_start, pname, new_sz, ops, out_path, workers=24):
     t0 = time.time()
     comp_total = sum(op[2] for op in ops if op[2] > 0)
-    print(f"=== Extracting [{pname}] raw={new_sz/1024/1024:.1f} MiB, download={comp_total/1024/1024:.1f} MiB ({len(ops)} ops, {workers}x workers) ===", flush=True)
+    print(f"=== Extracting [{pname}] raw={new_sz/1024/1024:.1f} MiB, download={comp_total/1024/1024:.1f} MiB ({len(ops)} ops, {workers}x workers across {len(pool.mirrors)} mirrors) ===", flush=True)
 
-    # Pre-create sparse output file at exact size
     with open(out_path, "wb") as f:
         f.truncate(new_sz)
 
-    # Group adjacent non-empty ops into ~8-16 MiB HTTP Range batches to minimize HTTP round-trips!
     data_ops = [op for op in ops if op[0] != 6 and op[2] > 0]
     data_ops.sort(key=lambda o: o[1])
     batches = []
     cur_batch = []
     cur_start, cur_end = 0, 0
-    MAX_BATCH = 16 * 1024 * 1024
+    MAX_BATCH = 8 * 1024 * 1024
     for op in data_ops:
         s = op[1]
         e = op[1] + op[2] - 1
@@ -193,7 +303,7 @@ def extract_partition(url, block_size, data_blob_start, pname, new_sz, ops, out_
 
     def process_batch(batch):
         b_start, b_end, b_ops = batch
-        blob = fetch_range(url, data_blob_start + b_start, data_blob_start + b_end)
+        blob = pool.fetch_range(data_blob_start + b_start, data_blob_start + b_end)
         mv = memoryview(blob)
         for op_type, d_off, d_len, dst_exts in b_ops:
             rel = d_off - b_start
@@ -215,9 +325,10 @@ def extract_partition(url, block_size, data_blob_start, pname, new_sz, ops, out_
             for fut in concurrent.futures.as_completed(futs):
                 done_bytes += fut.result()
                 now = time.time()
-                if now - last_log >= 10.0 or done_bytes == comp_total:
+                if now - last_log >= 5.0 or done_bytes == comp_total:
                     dt = max(0.1, now - t0)
-                    print(f"  [{pname}] {done_bytes/1024/1024:.1f} / {comp_total/1024/1024:.1f} MiB ({(done_bytes/1024/1024)/dt:.1f} MiB/s)", flush=True)
+                    pct = (done_bytes * 100.0 / comp_total) if comp_total else 100.0
+                    print(f"  [{pname}] {done_bytes/1024/1024:.1f} / {comp_total/1024/1024:.1f} MiB ({pct:.1f}%, {(done_bytes/1024/1024)/dt:.1f} MiB/s)", flush=True)
                     last_log = now
     finally:
         os.close(fd)
@@ -229,13 +340,17 @@ def main():
     wanted = sys.argv[3:]
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    total, entries = parse_zip_entries(url)
+    workers = int(os.environ.get("VIVO_WORKERS", "24"))
+    per_host_cap = max(8, workers // 2)
+    pool = MirrorPool(url, per_host_cap=per_host_cap)
+
+    total, entries = parse_zip_entries(pool)
     print(f"OTA ZIP total={total:,} B ({total/1024**3:.2f} GiB), entries={len(entries)}", flush=True)
     assert "payload.bin" in entries, "payload.bin not in ZIP"
     lh_off, comp_sz, uncomp_sz, method = entries["payload.bin"]
     assert method == 0, f"payload.bin not stored (method={method})"
-    p_start = get_entry_data_offset(url, lh_off)
-    block_size, data_blob_start, partitions = parse_manifest(url, p_start)
+    p_start = get_entry_data_offset(pool, lh_off)
+    block_size, data_blob_start, partitions = parse_manifest(pool, p_start)
     print(f"Manifest parsed: block_size={block_size}, partitions={len(partitions)}", flush=True)
 
     for pname in wanted:
@@ -243,8 +358,8 @@ def main():
             zname = pname[4:]
             if zname in entries:
                 zlh, zcsz, zusz, zm = entries[zname]
-                zoff = get_entry_data_offset(url, zlh)
-                raw = fetch_range(url, zoff, zoff + zcsz - 1)
+                zoff = get_entry_data_offset(pool, zlh)
+                raw = pool.fetch_range(zoff, zoff + zcsz - 1)
                 if zm == 8:
                     import zlib
                     raw = zlib.decompress(raw, -zlib.MAX_WBITS)
@@ -256,7 +371,7 @@ def main():
             print(f"  [WARN] Partition {pname} not in payload.bin, skipping", flush=True)
             continue
         new_sz, ops = partitions[pname]
-        extract_partition(url, block_size, data_blob_start, pname, new_sz, ops, str(out_dir / f"{pname}.img"))
+        extract_partition(pool, block_size, data_blob_start, pname, new_sz, ops, str(out_dir / f"{pname}.img"), workers=workers)
 
 if __name__ == "__main__":
     main()
