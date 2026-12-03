@@ -71,7 +71,7 @@ jobs:
             /tmp/originos7_out/boot-originos7.img \
             "${{ inputs.selinux_mode || 'permissive' }}" \
             1 \
-            /tmp/base_assets/Image.gz-dtb-a17-run28
+            /tmp/base_assets/kernel-run28-a17.Image
           ls -lh /tmp/originos7_out/boot-originos7.img
 
       - name: Build single-partition OriginOS 7 EROFS system.img (<= 5.10 GiB)
