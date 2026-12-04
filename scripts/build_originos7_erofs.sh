@@ -82,7 +82,7 @@ echo "=== Pre-debloat extracted root layout & sizes ==="
 ls -la "$WORK/merged" | head -n 60
 du -sh "$WORK/merged" "$WORK/merged"/* "$SYS_DIR"/* 2>/dev/null | sort -hr | head -n 30 | tee "$OUT_DIR/sizes-before-debloat.txt"
 
-# Diagnostic snapshot of OriginOS 7 donor
+# Diagnostic snapshot of OriginOS 7 dono
 DONOR_SDK="$(grep -m1 '^ro\.build\.version\.sdk=' "$SYS_DIR/build.prop" 2>/dev/null | cut -d= -f2 | tr -d '\r' || echo 37)"
 DONOR_RELEASE="$(grep -m1 '^ro\.build\.version\.release=' "$SYS_DIR/build.prop" 2>/dev/null | cut -d= -f2 | tr -d '\r' || echo 17)"
 DONOR_ORIGINOS="$(grep -m1 -E '^ro\.vivo\.os\.build\.display\.id=|^ro\.vivo\.rom\.version=' "$SYS_DIR/build.prop" 2>/dev/null | head -n1 | cut -d= -f2 | tr -d '\r' || echo OriginOS7)"
@@ -709,7 +709,7 @@ with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zou
             raw, n = patch_frt_arsc(raw); total += n
         zi = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
         zi.compress_type = zipfile.ZIP_STORED if info.filename == "resources.arsc" else info.compress_type
-        zi.external_attr = info.external_attr
+        zi.external_attr = info.external_att
         zout.writestr(zi, raw)
 assert total >= 3
 PY
@@ -785,7 +785,7 @@ p.write_bytes(buf)
 PY
 chmod 0755 "$SYS_DIR/bin/surfaceflinger"
 
-# 4.10 Deduplicate SELinux property_contexts / service_contexts / hwservice_contexts against frozen Android 11 vendor
+# 4.10 Deduplicate SELinux property_contexts / service_contexts / hwservice_contexts against frozen Android 11 vendo
 echo "=== Deduplicating SELinux contexts against frozen PCHM30 Android 11 vendor ==="
 python3 - "$WORK/merged" "$ASSETS_DIR/selinux" <<'PY'
 from pathlib import Path
@@ -1096,7 +1096,11 @@ for base in [
                 print(f"  [PASS] Disarmed tzdbg in {p}: /proc/tzdbg={c1}, /d/tzdbg={c2}")
 PY
 
-# 4.11.7 Surgical DEX patch of BatteryService.update() in services.jar (prevents false 30s low-battery shutdown)
+# 4.11.7 Surgical DEX patches in services.jar:
+#   (a) classes.dex: BatteryService.update() — prevents false 30s low-battery shutdown
+#   (b) classes2.dex: LocalDisplayAdapter$BacklightAdapter->setBacklight() — clamps minimum awake backlight
+#       from (0.0f, 0.03125f) up to 0.03125f (64/2047) for BOTH backlight and sdrBacklight so dragging
+#       the brightness slider to minimum never turns off PCHM30's NT36525B LCD, while preserving 0.0f/-1.0f/NaN screen-off.
 python3 - "$SYS_DIR/framework/services.jar" <<'PY'
 import hashlib, os, struct, sys, zipfile, zlib
 
@@ -1104,33 +1108,44 @@ jar_path = sys.argv[1]
 with zipfile.ZipFile(jar_path, "r") as zin:
     entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
 
+def uleb(b, off):
+    res, shift = 0, 0
+    while True:
+        x = b[off]; off += 1
+        res |= (x & 0x7f) << shift
+        if not (x & 0x80): break
+        shift += 7
+    return res, off
+
+def dex_helpers(buf):
+    str_ids_size, str_ids_off = struct.unpack_from("<II", buf, 56)
+    type_ids_size, type_ids_off = struct.unpack_from("<II", buf, 64)
+    method_ids_size, method_ids_off = struct.unpack_from("<II", buf, 88)
+    class_defs_size, class_defs_off = struct.unpack_from("<II", buf, 96)
+    def get_str(idx):
+        off = struct.unpack_from("<I", buf, str_ids_off + idx * 4)[0]
+        _, off = uleb(buf, off)
+        return buf[off:buf.index(0, off)].decode("utf-8", "replace")
+    def get_type(idx):
+        return get_str(struct.unpack_from("<I", buf, type_ids_off + idx * 4)[0])
+    def get_method(idx):
+        c, _, n = struct.unpack_from("<HHI", buf, method_ids_off + idx * 8)
+        return f"{get_type(c)}->{get_str(n)}"
+    return class_defs_size, class_defs_off, get_type, get_method
+
+def fix_dex_checksum(buf):
+    buf[12:32] = hashlib.sha1(buf[32:]).digest()
+    adler = zlib.adler32(buf[12:]) & 0xffffffff
+    struct.pack_into("<I", buf, 8, adler)
+    return adle
+
 new_entries = []
-patched = False
+patched_bat = False
+patched_brt = False
 for info, data in entries:
     if info.filename == "classes.dex":
         buf = bytearray(data)
-        str_ids_size, str_ids_off = struct.unpack_from("<II", buf, 56)
-        type_ids_size, type_ids_off = struct.unpack_from("<II", buf, 64)
-        method_ids_size, method_ids_off = struct.unpack_from("<II", buf, 88)
-        class_defs_size, class_defs_off = struct.unpack_from("<II", buf, 96)
-        def uleb(b, off):
-            res, shift = 0, 0
-            while True:
-                x = b[off]; off += 1
-                res |= (x & 0x7f) << shift
-                if not (x & 0x80): break
-                shift += 7
-            return res, off
-        def get_str(idx):
-            off = struct.unpack_from("<I", buf, str_ids_off + idx * 4)[0]
-            _, off = uleb(buf, off)
-            return buf[off:buf.index(0, off)].decode("utf-8", "replace")
-        def get_type(idx):
-            return get_str(struct.unpack_from("<I", buf, type_ids_off + idx * 4)[0])
-        def get_method(idx):
-            c, _, n = struct.unpack_from("<HHI", buf, method_ids_off + idx * 8)
-            return f"{get_type(c)}.{get_str(n)}"
-
+        class_defs_size, class_defs_off, get_type, get_method = dex_helpers(buf)
         for i in range(class_defs_size):
             base = class_defs_off + i * 32
             cidx, _, _, _, _, _, cdoff, _ = struct.unpack_from("<IIIIIIII", buf, base)
@@ -1145,7 +1160,7 @@ for info, data in entries:
                 for _ in range(cnt):
                     diff, off = uleb(buf, off); midx += diff
                     _, off = uleb(buf, off); mcoff, off = uleb(buf, off)
-                    if get_method(midx).endswith(".update") and mcoff:
+                    if get_method(midx).endswith("->update") and mcoff:
                         insns_off = mcoff + 16
                         expected = [0x8352, 0x098b, 0x3001, 0x8352, 0x098c, 0x3101, 0x0315, 0xf000, 0x0495, 0x0300, 0x8459, 0x098b, 0x13b5, 0x8359, 0x098c]
                         actual = [struct.unpack_from("<H", buf, insns_off + (247 + k) * 2)[0] for k in range(len(expected))]
@@ -1153,20 +1168,65 @@ for info, data in entries:
                         repl = [0x0012, 0x0112] + [0x0000] * 13
                         for k, w in enumerate(repl):
                             struct.pack_into("<H", buf, insns_off + (247 + k) * 2, w)
-                        buf[12:32] = hashlib.sha1(buf[32:]).digest()
-                        adler = zlib.adler32(buf[12:]) & 0xffffffff
-                        struct.pack_into("<I", buf, 8, adler)
+                        adler = fix_dex_checksum(buf)
                         print(f"  [PASS] Patched BatteryService.update() DEX, adler32=0x{adler:08x}")
-                        patched = True
+                        patched_bat = True
+                        data = bytes(buf)
+    elif info.filename == "classes2.dex":
+        buf = bytearray(data)
+        class_defs_size, class_defs_off, get_type, get_method = dex_helpers(buf)
+        for i in range(class_defs_size):
+            base = class_defs_off + i * 32
+            cidx, _, _, _, _, _, cdoff, _ = struct.unpack_from("<IIIIIIII", buf, base)
+            if get_type(cidx) != "Lcom/android/server/display/LocalDisplayAdapter$BacklightAdapter;" or cdoff == 0:
+                continue
+            off = cdoff
+            sf, off = uleb(buf, off); if_, off = uleb(buf, off); dm, off = uleb(buf, off); vm, off = uleb(buf, off)
+            for _ in range(sf + if_):
+                _, off = uleb(buf, off); _, off = uleb(buf, off)
+            for cnt in (dm, vm):
+                midx = 0
+                for _ in range(cnt):
+                    diff, off = uleb(buf, off); midx += diff
+                    _, off = uleb(buf, off); mcoff, off = uleb(buf, off)
+                    if get_method(midx).endswith("->setBacklight") and mcoff:
+                        insns_off = mcoff + 16
+                        w_015 = struct.unpack_from("<H", buf, insns_off + 0x015 * 2)[0]
+                        w_016_01b = [struct.unpack_from("<H", buf, insns_off + (0x016 + k) * 2)[0] for k in range(6)]
+                        w_050 = struct.unpack_from("<H", buf, insns_off + 0x050 * 2)[0]
+                        assert w_015 == 0x1001, f"Unexpected word @0x015: 0x{w_015:04x}"
+                        assert w_016_01b == [0x0163, 0x65e4, 0x0212, 0x0312, 0x0138, 0x002c], f"Unexpected @0x016..0x01b: {[hex(x) for x in w_016_01b]}"
+                        assert w_050 == 0x0401, f"Unexpected word @0x050: 0x{w_050:04x}"
+                        patch_words = [
+                            0x0212,         # 0x016: const/4 v2, #0 (0.0f)
+                            0x0315, 0x3d00, # 0x017: const/high16 v3, 0x3d00 (0.03125f = 64/2047)
+                            0x012d, 0x0200, # 0x019: cmpl-float v1, v0, v2
+                            0x013d, 0x0007, # 0x01b: if-lez v1, +7 (-> 0x022)
+                            0x012d, 0x0300, # 0x01d: cmpl-float v1, v0, v3
+                            0x013b, 0x0003, # 0x01f: if-gez v1, +3 (-> 0x022)
+                            0x3001,         # 0x021: move v0, v3
+                            0x012d, 0x020f, # 0x022: cmpl-float v1, v15, v2
+                            0x013d, 0x0007, # 0x024: if-lez v1, +7 (-> 0x02b)
+                            0x012d, 0x030f, # 0x026: cmpl-float v1, v15, v3
+                            0x013b, 0x0003, # 0x028: if-gez v1, +3 (-> 0x02b)
+                            0x3f01,         # 0x02a: move v15, v3
+                            0x0312,         # 0x02b: const/4 v3, #0
+                        ]
+                        patch_words += [0x0000] * (58 - len(patch_words))
+                        for k, w in enumerate(patch_words):
+                            struct.pack_into("<H", buf, insns_off + (0x016 + k) * 2, w)
+                        adler = fix_dex_checksum(buf)
+                        print(f"  [PASS] Patched LocalDisplayAdapter$BacklightAdapter->setBacklight() DEX (min=0.03125f), adler32=0x{adler:08x}")
+                        patched_brt = True
                         data = bytes(buf)
     new_entries.append((info, data))
 
-assert patched, "Failed to locate/patch BatteryService.update()!"
+assert patched_bat and patched_brt, f"Failed to patch services.jar: bat={patched_bat} brt={patched_brt}"
 with zipfile.ZipFile(jar_path, "w") as zout:
     for info, data in new_entries:
         zi = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
         zi.compress_type = zipfile.ZIP_STORED if info.filename.endswith(".dex") else info.compress_type
-        zi.external_attr = info.external_attr
+        zi.external_attr = info.external_att
         zout.writestr(zi, data)
 PY
 chmod 0644 "$SYS_DIR/framework/services.jar"
@@ -1226,14 +1286,14 @@ for rel in ["lib64/libcameraservice.so", "bin/cameraserver", "bin/lib/cameraserv
     if is64:
         struct.pack_into("<II", buf, foff1, 0x52800000, 0xD65F03C0)  # mov w0, #0; ret
     else:
-        struct.pack_into("<HH", buf, foff1, 0x2000, 0x4770)          # movs r0, #0; bx lr
+        struct.pack_into("<HH", buf, foff1, 0x2000, 0x4770)          # movs r0, #0; bx l
     # 2. Camera3Device::getVivoCameraProviderEv -> immediate ret (eliminates 10.1s connectDevice timeout)
     va2 = find_sym(path, "_ZN7android13Camera3Device21getVivoCameraProviderEv")
     foff2 = vaddr_to_foff(buf, va2 & ~1 if not is64 else va2)
     if is64:
         struct.pack_into("<I", buf, foff2, 0xD65F03C0)               # ret
     else:
-        struct.pack_into("<H", buf, foff2, 0x4770)                   # bx lr
+        struct.pack_into("<H", buf, foff2, 0x4770)                   # bx l
     open(path, "wb").write(buf)
     print(f"  [PASS] Patched {rel}: registVivoDevice@0x{foff1:x}, getVivoCameraProvider@0x{foff2:x}")
 
