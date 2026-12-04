@@ -61,7 +61,7 @@ PY_SK
 fi
 
 echo "=== Original boot header ==="
-cat heade
+cat header
 
 python3 - "$SELINUX_MODE" "$DEBUG_KMSG" <<'PY'
 import sys, re
@@ -83,7 +83,7 @@ for line in s.splitlines():
 p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 PY
 echo "=== Updated cmdline (selinux=${SELINUX_MODE}, debug_kmsg=${DEBUG_KMSG}) ==="
-grep '^cmdline=' heade
+grep '^cmdline=' header
 
 if [ ! -f ramdisk.cpio ]; then
   echo "[FATAL] ramdisk.cpio not found in boot.img!"

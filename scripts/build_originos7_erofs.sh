@@ -82,7 +82,7 @@ echo "=== Pre-debloat extracted root layout & sizes ==="
 ls -la "$WORK/merged" | head -n 60
 du -sh "$WORK/merged" "$WORK/merged"/* "$SYS_DIR"/* 2>/dev/null | sort -hr | head -n 30 | tee "$OUT_DIR/sizes-before-debloat.txt"
 
-# Diagnostic snapshot of OriginOS 7 dono
+# Diagnostic snapshot of OriginOS 7 donor
 DONOR_SDK="$(grep -m1 '^ro\.build\.version\.sdk=' "$SYS_DIR/build.prop" 2>/dev/null | cut -d= -f2 | tr -d '\r' || echo 37)"
 DONOR_RELEASE="$(grep -m1 '^ro\.build\.version\.release=' "$SYS_DIR/build.prop" 2>/dev/null | cut -d= -f2 | tr -d '\r' || echo 17)"
 DONOR_ORIGINOS="$(grep -m1 -E '^ro\.vivo\.os\.build\.display\.id=|^ro\.vivo\.rom\.version=' "$SYS_DIR/build.prop" 2>/dev/null | head -n1 | cut -d= -f2 | tr -d '\r' || echo OriginOS7)"
@@ -709,7 +709,7 @@ with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zou
             raw, n = patch_frt_arsc(raw); total += n
         zi = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
         zi.compress_type = zipfile.ZIP_STORED if info.filename == "resources.arsc" else info.compress_type
-        zi.external_attr = info.external_att
+        zi.external_attr = info.external_attr
         zout.writestr(zi, raw)
 assert total >= 3
 PY
@@ -785,7 +785,7 @@ p.write_bytes(buf)
 PY
 chmod 0755 "$SYS_DIR/bin/surfaceflinger"
 
-# 4.10 Deduplicate SELinux property_contexts / service_contexts / hwservice_contexts against frozen Android 11 vendo
+# 4.10 Deduplicate SELinux property_contexts / service_contexts / hwservice_contexts against frozen Android 11 vendor
 echo "=== Deduplicating SELinux contexts against frozen PCHM30 Android 11 vendor ==="
 python3 - "$WORK/merged" "$ASSETS_DIR/selinux" <<'PY'
 from pathlib import Path
@@ -1137,7 +1137,7 @@ def fix_dex_checksum(buf):
     buf[12:32] = hashlib.sha1(buf[32:]).digest()
     adler = zlib.adler32(buf[12:]) & 0xffffffff
     struct.pack_into("<I", buf, 8, adler)
-    return adle
+    return adler
 
 new_entries = []
 patched_bat = False
@@ -1226,7 +1226,7 @@ with zipfile.ZipFile(jar_path, "w") as zout:
     for info, data in new_entries:
         zi = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
         zi.compress_type = zipfile.ZIP_STORED if info.filename.endswith(".dex") else info.compress_type
-        zi.external_attr = info.external_att
+        zi.external_attr = info.external_attr
         zout.writestr(zi, data)
 PY
 chmod 0644 "$SYS_DIR/framework/services.jar"
@@ -1286,14 +1286,14 @@ for rel in ["lib64/libcameraservice.so", "bin/cameraserver", "bin/lib/cameraserv
     if is64:
         struct.pack_into("<II", buf, foff1, 0x52800000, 0xD65F03C0)  # mov w0, #0; ret
     else:
-        struct.pack_into("<HH", buf, foff1, 0x2000, 0x4770)          # movs r0, #0; bx l
+        struct.pack_into("<HH", buf, foff1, 0x2000, 0x4770)          # movs r0, #0; bx lr
     # 2. Camera3Device::getVivoCameraProviderEv -> immediate ret (eliminates 10.1s connectDevice timeout)
     va2 = find_sym(path, "_ZN7android13Camera3Device21getVivoCameraProviderEv")
     foff2 = vaddr_to_foff(buf, va2 & ~1 if not is64 else va2)
     if is64:
         struct.pack_into("<I", buf, foff2, 0xD65F03C0)               # ret
     else:
-        struct.pack_into("<H", buf, foff2, 0x4770)                   # bx l
+        struct.pack_into("<H", buf, foff2, 0x4770)                   # bx lr
     open(path, "wb").write(buf)
     print(f"  [PASS] Patched {rel}: registVivoDevice@0x{foff1:x}, getVivoCameraProvider@0x{foff2:x}")
 
