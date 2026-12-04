@@ -1,9 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-# PCHM30 native hardware compatibility & smoothness tweaks for ColorOS 15 on Linux 4.14.
+# PCHM30 native hardware compatibility & smoothness tweaks for OriginOS 7 on Linux 4.14.
 on early-init
     # Direct-load /odm/firmware/tp/19021/FW_NF_NT36525B_BOE.bin without 60s ueventd timeout
     write /sys/module/firmware_class/parameters/path /odm/firmware
     write /sys/class/firmware/timeout 2
+
+# Ensure /system/etc/fonts.xml (-> /data/vfonts/fonts.xml) and VivoFont.ttf resolve for Chromium/WebView & Typeface
+on post-fs-data
+    mkdir /data/vfonts 0755 system system
+    copy /system/etc/fonts_default.xml /data/vfonts/fonts.xml
+    chmod 0644 /data/vfonts/fonts.xml
+    chown system system /data/vfonts/fonts.xml
+    symlink /system/fonts/Roboto-Regular.ttf /data/vfonts/VivoFont.ttf
 
 # Disable only the optional bootreceiver trace instance on the actual old kernel.
 on late-fs && property:ro.kernel.version=4.14
@@ -11,18 +19,18 @@ on late-fs && property:ro.kernel.version=4.14
 
 # Snapdragon 665 (sm6125) balanced smoothness & low-power battery tuning (verified on PCHM30)
 on property:sys.boot_completed=1
-    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/up_rate_limit_us 2000
-    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/down_rate_limit_us 5000
-    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/hispeed_load 85
-    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/hispeed_freq 1190400
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/up_rate_limit_us 1000
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/down_rate_limit_us 10000
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/hispeed_load 80
+    write /sys/devices/system/cpu/cpufreq/policy0/schedutil/hispeed_freq 1324800
     write /sys/devices/system/cpu/cpufreq/policy0/schedutil/pl 1
-    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/up_rate_limit_us 2000
-    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/down_rate_limit_us 5000
-    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/hispeed_load 85
-    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/hispeed_freq 1401600
+    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/up_rate_limit_us 1000
+    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/down_rate_limit_us 10000
+    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/hispeed_load 80
+    write /sys/devices/system/cpu/cpufreq/policy4/schedutil/hispeed_freq 1612800
     write /sys/devices/system/cpu/cpufreq/policy4/schedutil/pl 1
     write /proc/sys/vm/swappiness 60
-    write /sys/block/sda/queue/read_ahead_kb 128
+    write /sys/block/sda/queue/read_ahead_kb 256
     setprop debug.sf.oplus_display_trace.enable 0
     setprop debug.sf.auto_latch_unsignaled 1
     setprop persist.sys.pkwallet.support false

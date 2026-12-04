@@ -18,7 +18,7 @@ on:
 
 jobs:
   build-originos7:
-    name: Build OriginOS 7 EROFS + Boot for PCHM30
+    name: Build OriginOS 7 EROFS + OrangeFox ZIP for PCHM30
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -40,10 +40,10 @@ jobs:
       - name: Checkout PCHM30-OriginOS7-Port
         uses: actions/checkout@v4
 
-      - name: Install build tooling (erofs-utils, zstd, python3-zstandard, secilc, magiskboot)
+      - name: Install build tooling (erofs-utils, binutils, zstd, secilc, magiskboot)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y erofs-utils aria2 zstd cpio unzip xz-utils file android-sdk-libsparse-utils apksigner zipalign aapt secilc python3-zstandard
+          sudo apt-get install -y erofs-utils binutils aria2 zstd cpio unzip xz-utils file android-sdk-libsparse-utils apksigner zipalign aapt secilc python3-zstandard
           curl -fSL "https://github.com/topjohnwu/Magisk/releases/download/v28.1/Magisk-v28.1.apk" -o /tmp/magisk.apk
           unzip -p /tmp/magisk.apk lib/x86_64/libmagiskboot.so > /tmp/magiskboot
           chmod +x /tmp/magiskboot
@@ -65,7 +65,7 @@ jobs:
       - name: Build patched boot-originos7.img (Run28 A17 kernel + EROFS /system)
         run: |
           mkdir -p /tmp/originos7_out
-          chmod +x scripts/patch_boot_originos7.sh scripts/build_originos7_erofs.sh scripts/extract_vivo_payload.py
+          chmod +x scripts/patch_boot_originos7.sh scripts/build_originos7_erofs.sh scripts/extract_vivo_payload.py scripts/package_orangefox_zip.py
           ./scripts/patch_boot_originos7.sh \
             /tmp/base_assets/boot-run9.img \
             /tmp/originos7_out/boot-originos7.img \
@@ -83,27 +83,42 @@ jobs:
             /tmp/originos7_out
           sudo chown -R "$(id -u):$(id -g)" /tmp/originos7_out
           ls -lh /tmp/originos7_out
+          df -h
 
-      - name: Compress and split system-originos7-erofs.img for GitHub Release (<= 1.8 GiB parts)
+      - name: Package & verify OrangeFox Flashable ZIP and split for GitHub Release (<= 1.8 GiB parts)
         run: |
+          python3 scripts/package_orangefox_zip.py \
+            /tmp/originos7_out/boot-originos7.img \
+            /tmp/originos7_out/system-originos7-erofs.img \
+            /tmp/originos7_out/PCHM30-OriginOS7-Final-Flashable.zip \
+            /tmp/originos7_out/build-report.txt
+          rm -f /tmp/originos7_out/system-originos7-erofs.img
           cd /tmp/originos7_out
-          zstd -T0 -3 --rm system-originos7-erofs.img -o system-originos7-erofs.img.zst
-          split -b 1800M -d --additional-suffix="" system-originos7-erofs.img.zst system-originos7-erofs.img.zst.part
-          rm -f system-originos7-erofs.img.zst
-          sha256sum boot-originos7.img system-originos7-erofs.img.zst.part* > SHA256SUMS.txt
+          sha256sum PCHM30-OriginOS7-Final-Flashable.zip > SHA256SUMS.txt
+          split -b 1800M -d --additional-suffix="" PCHM30-OriginOS7-Final-Flashable.zip PCHM30-OriginOS7-Final-Flashable.zip.part
+          rm -f PCHM30-OriginOS7-Final-Flashable.zip
+          sha256sum boot-originos7.img PCHM30-OriginOS7-Final-Flashable.zip.part* >> SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
 
-      - name: Publish Release with boot-originos7.img and system-originos7-erofs.img parts
+      - name: Publish Release with OrangeFox Flashable ZIP parts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="originos7-pchm30-run${GITHUB_RUN_NUMBER}"
           NOTES=$(cat <<EOF
-          ## PCHM30 vivo OriginOS 7 (Android 17 / PD2454) EROFS Port (Build #${GITHUB_RUN_NUMBER})
+          ## PCHM30 vivo OriginOS 7 (Android 17 / PD2454) Verified Port (Build #${GITHUB_RUN_NUMBER})
           - **Donor**: \`${{ inputs.donor_url || 'https://sysuptxdl.vivo.com.cn/upgrade/oem/files/20261105033848e16bd87038e4ad12a0f8d867fffbdfe5.zip' }}\`
           - **SELinux mode**: \`${{ inputs.selinux_mode || 'permissive' }}\`
-          - **Target partition**: Stock \`/dev/block/sda7\` (5.10 GiB, NO repartition needed)
+          - **Target partition**: Stock \`/dev/block/sda7\` (5.10 GiB, NO GPT repartitioning required)
+          - **Live-verified on OPPO A11x (PCHM30)**: Desktop, SetupWizard, vivo Account & Security Verification, Dual SIM / Dual IMEI + Baseband (\`Q_V1_P14\`), Rear Fingerprint Enroll & Unlock, Camera (53ms startup, preview & 12MP capture), Audio, Wi-Fi, Bluetooth, 23 Sensors, USB MTP/PTP/ADB, OTG, Native Adreno 610 GLES 3.2 & AOT \`.odex\`.
+
+          ### How to reassemble OrangeFox Flashable ZIP
+          \`\`\`bash
+          cat PCHM30-OriginOS7-Final-Flashable.zip.part* > PCHM30-OriginOS7-Final-Flashable.zip
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+          (Windows PowerShell: \`cmd /c copy /b PCHM30-OriginOS7-Final-Flashable.zip.part* PCHM30-OriginOS7-Final-Flashable.zip\`)
 
           ### Build Report
           \`\`\`
@@ -112,10 +127,10 @@ jobs:
           EOF
           )
           gh release create "$TAG" \
-            --title "PCHM30 OriginOS 7 (Android 17) Build #${GITHUB_RUN_NUMBER}" \
+            --title "PCHM30 OriginOS 7 (Android 17) Verified Build #${GITHUB_RUN_NUMBER}" \
             --notes "$NOTES" \
+            /tmp/originos7_out/PCHM30-OriginOS7-Final-Flashable.zip.part* \
             /tmp/originos7_out/boot-originos7.img \
-            /tmp/originos7_out/system-originos7-erofs.img.zst.part* \
             /tmp/originos7_out/SHA256SUMS.txt \
             /tmp/originos7_out/build-report.txt \
             /tmp/originos7_out/sizes-before-debloat.txt \

@@ -552,6 +552,11 @@ PY
 
 # 4.7 Install PCHM30 init scripts, bridges, audio/mixer/fstab overrides, GrapheneCamera, static LCD/Biometric overlay
 cp -f "$ASSETS_DIR/init_sys/"*.rc "$SYS_DIR/etc/init/"
+if [ -f "$ASSETS_DIR/bin/pchm30-append-bcp.sh" ]; then
+  cp -f "$ASSETS_DIR/bin/pchm30-append-bcp.sh" "$SYS_DIR/bin/pchm30-append-bcp.sh"
+  chmod 0755 "$SYS_DIR/bin/pchm30-append-bcp.sh"
+  chown 0:2000 "$SYS_DIR/bin/pchm30-append-bcp.sh"
+fi
 cp -f "$ASSETS_DIR/init_sysext/"*.rc "$SYSEXT_DIR/etc/init/"
 cp -f "$ASSETS_DIR/bin_hw/pchm30-fingerprint-bridge" "$SYSEXT_DIR/bin/hw/"
 cp -f "$ASSETS_DIR/lib64/vendor.pchm30.hardware.biometrics.fingerprint@2.1.so" "$SYSEXT_DIR/lib64/"
@@ -721,47 +726,64 @@ PY
   echo "  [PASS] Signed patched FrameworksResTarget.apk"
 fi
 
-# 4.9 Patch QTI 3.x 0x080x0000 HWC opcode writers if present in SurfaceFlinger
-echo "=== Checking & patching QTI 3.x HWC opcode writers if present ==="
-python3 - "$SYS_DIR/lib64/libsurfaceflinger.so" "$SYSEXT_DIR/lib64/libsurfaceflinger.so" "$SYS_DIR/bin/surfaceflinger" <<'PY'
-import struct, sys
+# 4.9 Patch QTI 3.x 0x080x0000 HWC opcode writers in SurfaceFlinger (via .gnu_debugdata + symtab)
+echo "=== Checking & patching QTI 3.x HWC opcode writers in SurfaceFlinger ==="
+python3 - "$SYS_DIR/bin/surfaceflinger" <<'PY'
+import lzma, struct, sys
 from pathlib import Path
-RET = struct.pack("<I", 0xD65F03C0)
-TARGET_SYMS = (
+
+p = Path(sys.argv[1])
+assert p.is_file(), f"Missing {p}"
+buf = bytearray(p.read_bytes())
+
+def parse_shs(b):
+    e_shoff = struct.unpack_from("<Q", b, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", b, 58)
+    shs = [struct.unpack_from("<IIQQQQIIQQ", b, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    strtab = bytes(b[shs[e_shstrndx][4]:shs[e_shstrndx][4] + shs[e_shstrndx][5]])
+    named = {strtab[sh[0]:strtab.find(b"\x00", sh[0])].decode("ascii", "ignore"): sh for sh in shs}
+    return shs, named
+
+shs, named = parse_shs(buf)
+gd = named[".gnu_debugdata"]
+dec = lzma.decompress(bytes(buf[gd[4]:gd[4] + gd[5]]))
+dshs, _ = parse_shs(dec)
+text = named[".text"]
+tva, tfoff = text[3], text[4]
+
+TARGETS = (
+    "QtiHidlComposerHalExtension23qtiSetDisplayElapseTime",
+    "QtiHidlComposerHalExtension15qtiSetLayerType",
+    "QtiHidlComposerHalExtension16qtiTryDrawMethod",
+    "QtiHidlComposerHalExtension22qtiSetClientTarget_3_1",
+    "QtiHidlComposerHalExtension15qtiSetLayerFlag",
+    "QtiHidlComposerHalExtension18qtiSetCornerRadius",
     "HidlComposer13CommandWriter23qtiSetDisplayElapseTime",
     "HidlComposer13CommandWriter15qtiSetLayerType",
     "HidlComposer13CommandWriter22qtiSetClientTarget_3_1",
     "HidlComposer13CommandWriter15qtiSetLayerFlag",
 )
-total = 0
-for arg in sys.argv[1:]:
-    p = Path(arg)
-    if not p.is_file(): continue
-    buf = bytearray(p.read_bytes())
-    e_shoff = struct.unpack_from("<Q", buf, 40)[0]
-    e_shentsize, e_shnum = struct.unpack_from("<HH", buf, 58)
-    shs = [struct.unpack_from("<IIQQQQIIQQ", buf, e_shoff + i * e_shentsize) for i in range(e_shnum)]
-    patched = set()
-    for sh in shs:
-        if sh[1] in (2, 11):
-            sym_off, sym_sz, sym_link, sym_ent = sh[4], sh[5], sh[6], sh[9]
-            str_off = shs[sym_link][4]
-            for off in range(sym_off, sym_off + sym_sz, sym_ent):
-                st_name, _, _, st_shndx, st_val, _ = struct.unpack_from("<IBBHQQ", buf, off)
-                if st_val == 0 or st_shndx == 0 or st_shndx >= len(shs): continue
-                end = buf.find(b"\x00", str_off + st_name)
-                name = buf[str_off + st_name:end].decode("ascii", "ignore")
-                if any(t in name for t in TARGET_SYMS):
-                    sec = shs[st_shndx]
-                    foff = sec[4] + (st_val - sec[3])
-                    if foff not in patched:
-                        buf[foff:foff + 4] = RET
-                        patched.add(foff)
-                        print(f"  [PASS] Patched {p.name} {name} @ foff=0x{foff:x} -> ret")
-    if patched:
-        p.write_bytes(buf); total += len(patched)
-print(f"  Total QTI 3.x HWC opcode writers neutralized: {total} (0 is normal for non-QTI SurfaceFlinger)")
+MOV_W0_0_RET = struct.pack("<II", 0x52800000, 0xD65F03C0)
+patched = set()
+for sh in dshs:
+    if sh[1] in (2, 11):
+        so, ss, sl, se = sh[4], sh[5], sh[6], sh[9]
+        sto = dshs[sl][4]
+        for off in range(so, so + ss, se):
+            sn, _, _, _, sv, _ = struct.unpack_from("<IBBHQQ", dec, off)
+            if not sv:
+                continue
+            nm = dec[sto + sn:dec.find(b"\x00", sto + sn)].decode("ascii", "ignore")
+            if any(t in nm for t in TARGETS) and sv not in patched:
+                foff = tfoff + (sv - tva)
+                buf[foff:foff + 8] = MOV_W0_0_RET
+                patched.add(sv)
+                print(f"  [PASS] Neutralized QTI HWC 3.x writer {nm} @ va=0x{sv:08x} -> mov w0,#0; ret")
+
+assert len(patched) >= 5, f"Expected >= 5 QTI HWC writers patched, got {len(patched)}"
+p.write_bytes(buf)
 PY
+chmod 0755 "$SYS_DIR/bin/surfaceflinger"
 
 # 4.10 Deduplicate SELinux property_contexts / service_contexts / hwservice_contexts against frozen Android 11 vendor
 echo "=== Deduplicating SELinux contexts against frozen PCHM30 Android 11 vendor ==="
@@ -813,6 +835,419 @@ dedup("hwservice_contexts", vdir/"vendor_hwservice_contexts", [
     root/"product/etc/selinux/product_hwservice_contexts",
 ])
 PY
+
+# 4.11 Live-verified PCHM30 OriginOS 7 (v2-v19) binary, init, DEX, USB, vold, camera & bootclasspath fixes
+echo "=== Applying live-verified v2-v19 PCHM30 OriginOS 7 compatibility patches ==="
+
+# 4.11.1 Patch /system/bin/init (skip VMountVerifyPartitions + VOverlayfsMount + forced user-build setenforce(1))
+python3 - "$SYS_DIR/bin/init" <<'PY'
+import lzma, struct, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+buf = bytearray(p.read_bytes())
+
+def parse_shs(b):
+    e_shoff = struct.unpack_from("<Q", b, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", b, 58)
+    shs = [struct.unpack_from("<IIQQQQIIQQ", b, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    strtab = bytes(b[shs[e_shstrndx][4]:shs[e_shstrndx][4] + shs[e_shstrndx][5]])
+    named = {}
+    for sh in shs:
+        end = strtab.find(b"\x00", sh[0])
+        named[strtab[sh[0]:end].decode("ascii", "ignore")] = sh
+    return shs, named
+
+shs, named = parse_shs(buf)
+gd = named[".gnu_debugdata"]
+dec = lzma.decompress(bytes(buf[gd[4]:gd[4] + gd[5]]))
+dshs, _ = parse_shs(dec)
+text = named[".text"]
+text_va, text_foff = text[3], text[4]
+
+setup_va, setup_sz, vmount_va = None, 0, None
+for sh in dshs:
+    if sh[1] in (2, 11):
+        sym_off, sym_sz, sym_link, sym_ent = sh[4], sh[5], sh[6], sh[9]
+        str_off = dshs[sym_link][4]
+        for off in range(sym_off, sym_off + sym_sz, sym_ent):
+            st_name, _, _, _, st_val, st_size = struct.unpack_from("<IBBHQQ", dec, off)
+            if st_val == 0:
+                continue
+            end = dec.find(b"\x00", str_off + st_name)
+            name = dec[str_off + st_name:end].decode("ascii", "ignore")
+            if name == "_ZN7android4init12SetupSelinuxEPPc":
+                setup_va, setup_sz = st_val, st_size
+            elif "VMountVerifyPartitionsEv" in name:
+                vmount_va = st_val
+
+assert setup_va is not None and vmount_va is not None
+
+patched_skip = False
+for addr in range(setup_va, setup_va + 0x80, 4):
+    foff = text_foff + (addr - text_va)
+    insn = struct.unpack_from("<I", buf, foff)[0]
+    if (insn & 0xFF00001F) == 0x34000000:
+        imm19 = (insn >> 5) & 0x7FFFF
+        if imm19 & 0x40000:
+            imm19 -= 0x80000
+        b_insn = 0x14000000 | (imm19 & 0x03FFFFFF)
+        struct.pack_into("<I", buf, foff, b_insn)
+        print(f"  [PASS] init #1 SetupSelinux skip branch @ va=0x{addr:x}: 0x{insn:08x} -> 0x{b_insn:08x}")
+        patched_skip = True
+        break
+assert patched_skip, "SetupSelinux CBZ w0 skip branch not found!"
+
+vfoff = text_foff + (vmount_va - text_va)
+struct.pack_into("<I", buf, vfoff, 0xD65F03C0)
+print(f"  [PASS] init #2 VMountVerifyPartitions @ va=0x{vmount_va:x} -> RET")
+
+patched_enf = False
+for addr in range(setup_va, setup_va + setup_sz - 12, 4):
+    foff = text_foff + (addr - text_va)
+    i0, i1, i2 = struct.unpack_from("<III", buf, foff)
+    if i0 == 0x52800036 and i1 == 0x2a1603e0 and (i2 & 0xFC000000) == 0x94000000:
+        struct.pack_into("<I", buf, foff, 0x52800016)
+        print(f"  [PASS] init #3 Forced Enforcing -> Permissive @ va=0x{addr:x}")
+        patched_enf = True
+        break
+assert patched_enf, "Forced MOV w22, #1 before security_setenforce not found!"
+
+p.write_bytes(buf)
+PY
+chmod 0755 "$SYS_DIR/bin/init"
+
+# 4.11.2 Replace broken /cache symlink -> real directory + vendor mountpoints
+if [ -L "$WORK/merged/cache" ]; then
+  rm -f "$WORK/merged/cache"
+fi
+mkdir -p "$WORK/merged/cache" "$WORK/merged/mnt/vendor/persist" "$WORK/merged/mnt/vendor/opporeserve"
+chmod 0770 "$WORK/merged/cache"
+
+# 4.11.3 Patch init.rc (disable casefolding hang & f2fstuning; hook exec_start pchm30_append_bcp after derive_classpath)
+INIT_RC="$SYS_DIR/etc/init/hw/init.rc"
+sed -i 's/^\([[:space:]]*wait_for_prop ro\.casefolding\.adjusted 1\)/# [PCHM30-NO-HANG] \1/g' "$INIT_RC"
+sed -i 's/^\([[:space:]]*exec .*f2fstuning f2fsTuningPolicy\)/# [PCHM30-EXT4-DATA] \1/g' "$INIT_RC"
+python3 - "$INIT_RC" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+txt = p.read_text(encoding="utf-8", errors="replace")
+target = "    exec_start derive_classpath\n    load_exports /data/system/environ/classpath\n"
+repl = (
+    "    exec_start derive_classpath\n"
+    "    exec_start pchm30_append_bcp\n"
+    "    load_exports /data/system/environ/classpath\n"
+)
+assert target in txt, "derive_classpath block not found in init.rc!"
+p.write_text(txt.replace(target, repl, 1), encoding="utf-8")
+print("  [PASS] Hooked exec_start pchm30_append_bcp in init.rc")
+PY
+
+# 4.11.4 Disable incompatible vivo SM8750 daemons & non-NFC NfcNci
+if [ -f "$SYS_DIR/etc/init/securemount.rc" ]; then
+  sed -i 's/^\([[:space:]]*securemount[[:space:]]\)/# [PCHM30-DISABLED] \1/g' "$SYS_DIR/etc/init/securemount.rc"
+fi
+if [ -f "$SYS_DIR/etc/init/tango-binfmt.rc" ]; then
+  mv -f "$SYS_DIR/etc/init/tango-binfmt.rc" "$SYS_DIR/etc/init/tango-binfmt.rc.disabled"
+fi
+cat > "$SYS_DIR/bin/bspconfig_tool" <<'EOF_BSP'
+#!/system/bin/sh
+exit 0
+EOF_BSP
+chmod 0755 "$SYS_DIR/bin/bspconfig_tool"
+if [ -f "$WORK/merged/init.vivo.rc" ]; then
+  sed -i 's/^\([[:space:]]*start bspconfigd\)/# [PCHM30-NO-VINIT-REBOOT] \1/g' "$WORK/merged/init.vivo.rc"
+  sed -i 's/^\([[:space:]]*start write_khsd\)/# [PCHM30-NO-KHS] \1/g' "$WORK/merged/init.vivo.rc"
+  python3 - "$WORK/merged/init.vivo.rc" <<'PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+out = []
+for i, l in enumerate(lines):
+    out.append(l)
+    if l.strip().startswith("service vivo_daemon "):
+        if i + 1 >= len(lines) or "disabled" not in lines[i + 1]:
+            out.append("    disabled")
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+fi
+if [ -f "$SYS_DIR/etc/init/netboosterd.rc" ] && ! grep -q '^    disabled' "$SYS_DIR/etc/init/netboosterd.rc"; then
+  echo "    disabled" >> "$SYS_DIR/etc/init/netboosterd.rc"
+fi
+if [ -f "$SYS_DIR/etc/init/vivocameraserver.rc" ] && ! grep -q '^    disabled' "$SYS_DIR/etc/init/vivocameraserver.rc"; then
+  sed -i '/^service vivocameraserver/a\    disabled' "$SYS_DIR/etc/init/vivocameraserver.rc"
+fi
+rm -rf "$SYS_DIR/app/NfcNci"
+echo "  [PASS] Disabled bspconfigd/vivo_daemon/write_khsd/netboosterd/vivocameraserver/tango/securemount & removed NfcNci"
+
+# 4.11.5 Restore AOSP USB ConfigFS MTP/PTP + ADB rules + OPPO VID/PID
+USB_RC="$SYS_DIR/etc/init/hw/init.usb.configfs.rc"
+if [ -f "$USB_RC" ]; then
+  sed -i 's/write \/config\/usb_gadget\/g1\/idVendor 0x2d95/write \/config\/usb_gadget\/g1\/idVendor 0x22D9/g' "$USB_RC"
+  sed -i 's/write \/config\/usb_gadget\/g1\/idProduct 0x6001/write \/config\/usb_gadget\/g1\/idProduct 0x2769/g' "$USB_RC"
+  cat >> "$USB_RC" <<'EOF_USB'
+
+# [PCHM30 USB ConfigFS MTP/PTP + ADB support for frozen Android 11 vendor (use_ffs_mtp=0)]
+on property:sys.usb.config=mtp && property:sys.usb.configfs=1
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "mtp"
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    rm /config/usb_gadget/g1/configs/b.1/f3
+    rm /config/usb_gadget/g1/configs/b.1/f4
+    rm /config/usb_gadget/g1/configs/b.1/f5
+    rm /config/usb_gadget/g1/configs/b.1/f6
+    rm /config/usb_gadget/g1/configs/b.1/f7
+    rm /config/usb_gadget/g1/configs/b.1/f8
+    rm /config/usb_gadget/g1/configs/b.1/f9
+    symlink /config/usb_gadget/g1/functions/mtp.gs0 /config/usb_gadget/g1/configs/b.1/f1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state ${sys.usb.config}
+
+on property:sys.usb.config=mtp,adb && property:sys.usb.configfs=1
+    start adbd
+
+on property:sys.usb.ffs.ready=1 && property:sys.usb.config=mtp,adb && property:sys.usb.configfs=1
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "mtp_adb"
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    rm /config/usb_gadget/g1/configs/b.1/f3
+    rm /config/usb_gadget/g1/configs/b.1/f4
+    rm /config/usb_gadget/g1/configs/b.1/f5
+    rm /config/usb_gadget/g1/configs/b.1/f6
+    rm /config/usb_gadget/g1/configs/b.1/f7
+    rm /config/usb_gadget/g1/configs/b.1/f8
+    rm /config/usb_gadget/g1/configs/b.1/f9
+    symlink /config/usb_gadget/g1/functions/mtp.gs0 /config/usb_gadget/g1/configs/b.1/f1
+    symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f2
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state ${sys.usb.config}
+
+on property:sys.usb.config=ptp && property:sys.usb.configfs=1
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "ptp"
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    rm /config/usb_gadget/g1/configs/b.1/f3
+    rm /config/usb_gadget/g1/configs/b.1/f4
+    rm /config/usb_gadget/g1/configs/b.1/f5
+    rm /config/usb_gadget/g1/configs/b.1/f6
+    rm /config/usb_gadget/g1/configs/b.1/f7
+    rm /config/usb_gadget/g1/configs/b.1/f8
+    rm /config/usb_gadget/g1/configs/b.1/f9
+    symlink /config/usb_gadget/g1/functions/ptp.gs1 /config/usb_gadget/g1/configs/b.1/f1
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state ${sys.usb.config}
+
+on property:sys.usb.config=ptp,adb && property:sys.usb.configfs=1
+    start adbd
+
+on property:sys.usb.ffs.ready=1 && property:sys.usb.config=ptp,adb && property:sys.usb.configfs=1
+    write /config/usb_gadget/g1/configs/b.1/strings/0x409/configuration "ptp_adb"
+    rm /config/usb_gadget/g1/configs/b.1/f1
+    rm /config/usb_gadget/g1/configs/b.1/f2
+    rm /config/usb_gadget/g1/configs/b.1/f3
+    rm /config/usb_gadget/g1/configs/b.1/f4
+    rm /config/usb_gadget/g1/configs/b.1/f5
+    rm /config/usb_gadget/g1/configs/b.1/f6
+    rm /config/usb_gadget/g1/configs/b.1/f7
+    rm /config/usb_gadget/g1/configs/b.1/f8
+    rm /config/usb_gadget/g1/configs/b.1/f9
+    symlink /config/usb_gadget/g1/functions/ptp.gs1 /config/usb_gadget/g1/configs/b.1/f1
+    symlink /config/usb_gadget/g1/functions/ffs.adb /config/usb_gadget/g1/configs/b.1/f2
+    write /config/usb_gadget/g1/UDC ${sys.usb.controller}
+    setprop sys.usb.state ${sys.usb.config}
+EOF_USB
+  chmod 0644 "$USB_RC"
+fi
+
+# 4.11.6 Clean vold.rc (strip vivo FBE hooks) & disarm /proc/tzdbg -> /proc/tzdbX (prevents Linux 4.14 kernel panic)
+cat > "$SYS_DIR/etc/init/vold.rc" <<'EOF_VOLD'
+service vold /system/bin/vold \
+        --blkid_context=u:r:blkid:s0 --blkid_untrusted_context=u:r:blkid_untrusted:s0 \
+        --fsck_context=u:r:fsck:s0 --fsck_untrusted_context=u:r:fsck_untrusted:s0
+    class core
+    ioprio be 2
+    task_profiles ProcessCapacityHigh
+    shutdown critical
+    group root reserved_disk
+    user root
+    reboot_on_failure reboot,vold-failed
+EOF_VOLD
+chmod 0644 "$SYS_DIR/etc/init/vold.rc"
+python3 - "$SYS_DIR" "$SYSEXT_DIR" <<'PY'
+import os, sys
+for base in [
+    os.path.join(sys.argv[1], "bin"),
+    os.path.join(sys.argv[1], "lib64"),
+    os.path.join(sys.argv[2], "bin"),
+]:
+    if not os.path.isdir(base):
+        continue
+    for fn in os.listdir(base):
+        p = os.path.join(base, fn)
+        if os.path.isfile(p) and not os.path.islink(p):
+            data = open(p, "rb").read()
+            c1, c2 = data.count(b"/proc/tzdbg"), data.count(b"/d/tzdbg")
+            if c1 or c2:
+                nd = data.replace(b"/proc/tzdbg", b"/proc/tzdbX").replace(b"/d/tzdbg", b"/d/tzdbX")
+                assert len(nd) == len(data)
+                open(p, "wb").write(nd)
+                print(f"  [PASS] Disarmed tzdbg in {p}: /proc/tzdbg={c1}, /d/tzdbg={c2}")
+PY
+
+# 4.11.7 Surgical DEX patch of BatteryService.update() in services.jar (prevents false 30s low-battery shutdown)
+python3 - "$SYS_DIR/framework/services.jar" <<'PY'
+import hashlib, os, struct, sys, zipfile, zlib
+
+jar_path = sys.argv[1]
+with zipfile.ZipFile(jar_path, "r") as zin:
+    entries = [(info, zin.read(info.filename)) for info in zin.infolist()]
+
+new_entries = []
+patched = False
+for info, data in entries:
+    if info.filename == "classes.dex":
+        buf = bytearray(data)
+        str_ids_size, str_ids_off = struct.unpack_from("<II", buf, 56)
+        type_ids_size, type_ids_off = struct.unpack_from("<II", buf, 64)
+        method_ids_size, method_ids_off = struct.unpack_from("<II", buf, 88)
+        class_defs_size, class_defs_off = struct.unpack_from("<II", buf, 96)
+        def uleb(b, off):
+            res, shift = 0, 0
+            while True:
+                x = b[off]; off += 1
+                res |= (x & 0x7f) << shift
+                if not (x & 0x80): break
+                shift += 7
+            return res, off
+        def get_str(idx):
+            off = struct.unpack_from("<I", buf, str_ids_off + idx * 4)[0]
+            _, off = uleb(buf, off)
+            return buf[off:buf.index(0, off)].decode("utf-8", "replace")
+        def get_type(idx):
+            return get_str(struct.unpack_from("<I", buf, type_ids_off + idx * 4)[0])
+        def get_method(idx):
+            c, _, n = struct.unpack_from("<HHI", buf, method_ids_off + idx * 8)
+            return f"{get_type(c)}.{get_str(n)}"
+
+        for i in range(class_defs_size):
+            base = class_defs_off + i * 32
+            cidx, _, _, _, _, _, cdoff, _ = struct.unpack_from("<IIIIIIII", buf, base)
+            if get_type(cidx) != "Lcom/android/server/BatteryService;" or cdoff == 0:
+                continue
+            off = cdoff
+            sf, off = uleb(buf, off); if_, off = uleb(buf, off); dm, off = uleb(buf, off); vm, off = uleb(buf, off)
+            for _ in range(sf + if_):
+                _, off = uleb(buf, off); _, off = uleb(buf, off)
+            for cnt in (dm, vm):
+                midx = 0
+                for _ in range(cnt):
+                    diff, off = uleb(buf, off); midx += diff
+                    _, off = uleb(buf, off); mcoff, off = uleb(buf, off)
+                    if get_method(midx).endswith(".update") and mcoff:
+                        insns_off = mcoff + 16
+                        expected = [0x8352, 0x098b, 0x3001, 0x8352, 0x098c, 0x3101, 0x0315, 0xf000, 0x0495, 0x0300, 0x8459, 0x098b, 0x13b5, 0x8359, 0x098c]
+                        actual = [struct.unpack_from("<H", buf, insns_off + (247 + k) * 2)[0] for k in range(len(expected))]
+                        assert actual == expected, f"Mismatch at BatteryService.update @247: {[hex(x) for x in actual]}"
+                        repl = [0x0012, 0x0112] + [0x0000] * 13
+                        for k, w in enumerate(repl):
+                            struct.pack_into("<H", buf, insns_off + (247 + k) * 2, w)
+                        buf[12:32] = hashlib.sha1(buf[32:]).digest()
+                        adler = zlib.adler32(buf[12:]) & 0xffffffff
+                        struct.pack_into("<I", buf, 8, adler)
+                        print(f"  [PASS] Patched BatteryService.update() DEX, adler32=0x{adler:08x}")
+                        patched = True
+                        data = bytes(buf)
+    new_entries.append((info, data))
+
+assert patched, "Failed to locate/patch BatteryService.update()!"
+with zipfile.ZipFile(jar_path, "w") as zout:
+    for info, data in new_entries:
+        zi = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
+        zi.compress_type = zipfile.ZIP_STORED if info.filename.endswith(".dex") else info.compress_type
+        zi.external_attr = info.external_attr
+        zout.writestr(zi, data)
+PY
+chmod 0644 "$SYS_DIR/framework/services.jar"
+rm -f "$SYS_DIR/framework/oat/arm64/services.art"* \
+      "$SYS_DIR/framework/oat/arm64/services.odex"* \
+      "$SYS_DIR/framework/oat/arm64/services.vdex"* \
+      "$SYS_DIR/framework/services.jar.fsv_meta" \
+      "$SYS_DIR/framework/services.jar.prof"*
+
+# 4.11.8 Camera fixes: bypass 500s registVivoDevice + 10.1s getVivoCameraProvider + VivoJsonResourceManager deadlock
+python3 - "$SYS_DIR" <<'PY'
+import os, struct, subprocess, sys
+
+sys_dir = sys.argv[1]
+
+def vaddr_to_foff(data, vaddr):
+    ei_class = data[4]
+    if ei_class == 2:
+        e_phoff = struct.unpack_from("<Q", data, 32)[0]
+        e_phentsize = struct.unpack_from("<H", data, 54)[0]
+        e_phnum = struct.unpack_from("<H", data, 56)[0]
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            pt, pf, po, pv, pp, pfs, pms, pa = struct.unpack_from("<IIQQQQQQ", data, off)
+            if pt == 1 and pv <= vaddr < pv + pfs:
+                return po + (vaddr - pv)
+    elif ei_class == 1:
+        e_phoff = struct.unpack_from("<I", data, 28)[0]
+        e_phentsize = struct.unpack_from("<H", data, 42)[0]
+        e_phnum = struct.unpack_from("<H", data, 44)[0]
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            pt, po, pv, pp, pfs, pms, pf, pa = struct.unpack_from("<IIIIIIII", data, off)
+            if pt == 1 and pv <= vaddr < pv + pfs:
+                return po + (vaddr - pv)
+    raise RuntimeError(f"vaddr 0x{vaddr:x} not in PT_LOAD")
+
+def find_sym(elf_path, needle):
+    out = subprocess.check_output(["readelf", "-sW", elf_path], text=True, errors="replace")
+    for line in out.splitlines():
+        if needle in line:
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1], 16)
+                except ValueError:
+                    pass
+    raise RuntimeError(f"Symbol {needle} not found in {elf_path}")
+
+for rel in ["lib64/libcameraservice.so", "bin/cameraserver", "bin/lib/cameraserver"]:
+    path = os.path.join(sys_dir, rel)
+    buf = bytearray(open(path, "rb").read())
+    is64 = (buf[4] == 2)
+    # 1. VivoDevice::registVivoDeviceEv -> return 0
+    va1 = find_sym(path, "_ZN7android13cameraservice10VivoDevice16registVivoDeviceEv")
+    foff1 = vaddr_to_foff(buf, va1 & ~1 if not is64 else va1)
+    if is64:
+        struct.pack_into("<II", buf, foff1, 0x52800000, 0xD65F03C0)  # mov w0, #0; ret
+    else:
+        struct.pack_into("<HH", buf, foff1, 0x2000, 0x4770)          # movs r0, #0; bx lr
+    # 2. Camera3Device::getVivoCameraProviderEv -> immediate ret (eliminates 10.1s connectDevice timeout)
+    va2 = find_sym(path, "_ZN7android13Camera3Device21getVivoCameraProviderEv")
+    foff2 = vaddr_to_foff(buf, va2 & ~1 if not is64 else va2)
+    if is64:
+        struct.pack_into("<I", buf, foff2, 0xD65F03C0)               # ret
+    else:
+        struct.pack_into("<H", buf, foff2, 0x4770)                   # bx lr
+    open(path, "wb").write(buf)
+    print(f"  [PASS] Patched {rel}: registVivoDevice@0x{foff1:x}, getVivoCameraProvider@0x{foff2:x}")
+
+# 3. libVivoJsonResourceManager_jni.so getProductConfigProvider -> str xzr, [x8]; ret
+libjson = os.path.join(sys_dir, "lib64/libVivoJsonResourceManager_jni.so")
+buf = bytearray(open(libjson, "rb").read())
+va = find_sym(libjson, "_ZN7android23VivoJsonResourceManager24getProductConfigProviderEv")
+foff = vaddr_to_foff(buf, va)
+struct.pack_into("<II", buf, foff, 0xF900011F, 0xD65F03C0)  # str xzr, [x8]; ret
+open(libjson, "wb").write(buf)
+print(f"  [PASS] Patched libVivoJsonResourceManager_jni.so getProductConfigProvider@0x{foff:x}")
+PY
+chmod 0644 "$SYS_DIR/lib64/libcameraservice.so" "$SYS_DIR/lib64/libVivoJsonResourceManager_jni.so"
+chmod 0755 "$SYS_DIR/bin/cameraserver" "$SYS_DIR/bin/lib/cameraserver"
 
 echo "===== 5. APPLYING PCHM30 ORIGINOS 7 BUILD.PROP & FIRMWARE SYMLINKS ====="
 python3 - "$WORK/merged" "$SYS_DIR" "$PROD_DIR" <<'PY'
@@ -877,6 +1312,15 @@ sys_overrides = {
     "debug.stagefright.omx_default_rank": "0",
     "persist.sys.vivo.refresh_rate": "60",
     "ro.vivo.product.overseas": "no",
+    "ro.product.property_source_order": "system,product,system_ext,vendor,odm",
+    "ro.product.system.model": "V2454A",
+    "ro.vivo.product.model": "PD2454",
+    "ro.vivo.product.release.model": "V2454A",
+    "ro.vivo.market.name": "vivo OriginOS 7",
+    "persist.vivo.phone.fps_max": "60",
+    "persist.vivo.phone.panel_type": "LCD",
+    "persist.vivo.phone.vivo_promotion": "0",
+    "config.disable_vivocameraservice": "true",
 }
 patch_prop(sys_dir / "build.prop", overrides=sys_overrides)
 print("  [PASS] Patched OriginOS 7 /system/build.prop for PCHM30 Android 17 / Linux 4.14")
@@ -926,6 +1370,9 @@ cat >> "$FC_MERGED" <<'EOF_FC'
 /(system_ext|system/system_ext)/etc/pchm30/mixer_paths\.xml     u:object_r:vendor_configs_file:s0
 /(system_ext|system/system_ext)/etc/pchm30/FrameworksResTarget\.apk u:object_r:vendor_overlay_file:s0
 /(system_ext|system/system_ext)/apex/com\.android\.vndk\.v30\.apex u:object_r:system_file:s0
+/cache                                                          u:object_r:cache_file:s0
+/system/bin/pchm30-append-bcp\.sh                              u:object_r:system_file:s0
+/system/etc/init/pchm30-append-bcp\.rc                         u:object_r:system_file:s0
 EOF_FC
 
 SYS_IMG="$OUT_DIR/system-originos7-erofs.img"
@@ -960,4 +1407,5 @@ fi
   echo "erofs_fsck=PASS"
 } | tee "$OUT_DIR/build-report.txt"
 
+rm -rf "$WORK"
 echo "[PASS] system-originos7-erofs.img verified and fits cleanly inside PCHM30 sda7!"

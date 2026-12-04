@@ -1,0 +1,7 @@
+service pchm30_append_bcp /system/bin/sh /system/bin/pchm30-append-bcp.sh
+    class core
+    user root
+    group root system
+    seclabel u:r:su:s0
+    oneshot
+    disabled

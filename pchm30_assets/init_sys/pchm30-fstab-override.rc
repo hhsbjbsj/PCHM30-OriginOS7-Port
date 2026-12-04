@@ -2,3 +2,12 @@
 # before early-fs (vold) and fs/late-fs (mount_all) execute.
 on early-init
     mount none /system_ext/etc/pchm30/fstab.qcom /vendor/etc/fstab.qcom bind
+
+# Guarantee /data is mounted RW on PCHM30 DFE ext4 userdata before post-fs-data runs
+on late-fs
+    mount ext4 /dev/block/bootdevice/by-name/userdata /data noatime nosuid nodev barrier=1 noauto_da_alloc lazytime
+    setprop ro.crypto.state unencrypted
+
+# Guarantee nonencrypted fires after on boot (starts class main + class late_start including installd)
+on boot
+    trigger nonencrypted
